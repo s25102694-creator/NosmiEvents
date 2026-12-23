@@ -1,4 +1,4 @@
-<project xmlns="http://apache.org" xmlns:xsi="http://w3.org"
+<project "http://apache.org" "http://w3.org"
          xsi:schemaLocation="http://apache.org http://apache.org">
     <modelVersion>4.0.0</modelVersion>
     <groupId>ru.nosmiworld</groupId>
@@ -12,7 +12,7 @@
     <repositories>
         <repository>
             <id>papermc</id>
-            <url>https://papermc.io</url>
+            <url>https://repo.papermc.io/repository/maven-public/</url>
         </repository>
         <repository>
             <id>jitpack.io</id>

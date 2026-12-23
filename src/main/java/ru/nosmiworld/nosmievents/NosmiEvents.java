@@ -1,0 +1,413 @@
+package ru.nosmiworld.nosmievents;
+
+import net.milkbowl.vault.economy.Economy;
+import org.bukkit.Bukkit;
+import org.bukkit.ChatColor;
+import org.bukkit.GameMode;
+import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.Particle;
+import org.bukkit.Sound;
+import org.bukkit.World;
+import org.bukkit.block.Barrel;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockState;
+import org.bukkit.block.Chest;
+import org.bukkit.block.data.Levelled;
+import org.bukkit.boss.BarColor;
+import org.bukkit.boss.BarStyle;
+import org.bukkit.boss.BossBar;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabCompleter;
+import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.entity.Display;
+import org.bukkit.entity.EntityType;
+import org.bukkit.entity.Player;
+import org.bukkit.entity.TextDisplay;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.plugin.RegisteredServiceProvider;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.scheduler.BukkitRunnable;
+
+import java.io.File;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompleter, Listener {
+
+    private Economy econ;
+    private File cooldownFile;
+    private YamlConfiguration cooldownCfg;
+
+    private static final long AUTO_INTERVAL_SEC = 30 * 60L;
+    private static final long PLAYER_COOLDOWN_MS = 3L * 24 * 60 * 60 * 1000;
+    private long secondsUntilNext = AUTO_INTERVAL_SEC;
+
+    private ActiveEvent currentEvent = null;
+    private BossBar bossBar;
+
+    public enum EventType {
+        BARREL("barrel", "&#FF5500&lБочка-убийца"),
+        MYSTIC("mystic", "&#AA00FF&lСундук мистики");
+
+        public final String id;
+        public final String displayName;
+
+        EventType(String id, String displayName) {
+            this.id = id;
+            this.displayName = displayName;
+        }
+
+        public static EventType fromString(String s) {
+            for (EventType t : values()) {
+                if (t.id.equalsIgnoreCase(s)) return t;
+            }
+            return null;
+        }
+    }
+
+    public enum Rarity {
+        GOVNO("govno", "&#8B4513&lГовно", BarColor.WHITE, 180, 150, 400),
+        SREDNYACHOK("srednyachok", "&#FFD700&lСреднячок", BarColor.YELLOW, 240, 400, 1200),
+        TOPCHIK("topchik", "&#FF2A2A&lТопчик", BarColor.RED, 300, 1000, 3500);
+
+        public final String id;
+        public final String displayName;
+        public final BarColor barColor;
+        public final int durationSec;
+        public final int minMoneyTick;
+        public final int maxMoneyTick;
+
+        Rarity(String id, String displayName, BarColor barColor, int durationSec, int minMoneyTick, int maxMoneyTick) {
+            this.id = id;
+            this.displayName = displayName;
+            this.barColor = barColor;
+            this.durationSec = durationSec;
+            this.minMoneyTick = minMoneyTick;
+            this.maxMoneyTick = maxMoneyTick;
+        }
+
+        public static Rarity fromString(String s) {
+            for (Rarity r : values()) {
+                if (r.id.equalsIgnoreCase(s)) return r;
+            }
+            return null;
+        }
+    }
+
+    private static class ActiveEvent {
+        final EventType type;
+        final Rarity rarity;
+        final Location center;
+        final List<BlockState> savedBlocks = new ArrayList<>();
+        final List<Location> containerLocs = new ArrayList<>();
+        TextDisplay hologram;
+        int timeLeft;
+        int maxTime;
+        boolean opened = false;
+        int cleanupTimer = 180;
+
+        ActiveEvent(EventType type, Rarity rarity, Location center) {
+            this.type = type;
+            this.rarity = rarity;
+            this.center = center;
+            this.timeLeft = rarity.durationSec;
+            this.maxTime = rarity.durationSec;
+        }
+    }
+
+    @Override
+    public void onEnable() {
+        if (!setupEconomy()) {
+            getLogger().severe("Vault или экономика не найдены! Отключение плагина...");
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
+
+        cooldownFile = new File(getDataFolder(), "cooldowns.yml");
+        if (!cooldownFile.exists()) {
+            getDataFolder().mkdirs();
+            try {
+                cooldownFile.createNewFile();
+            } catch (IOException ignored) {
+            }
+        }
+        cooldownCfg = YamlConfiguration.loadConfiguration(cooldownFile);
+
+        getCommand("event").setExecutor(this);
+        getCommand("event").setTabCompleter(this);
+        Bukkit.getPluginManager().registerEvents(this, this);
+
+        startMainLoop();
+    }
+
+    @Override
+    public void onDisable() {
+        if (currentEvent != null) {
+            endCurrentEvent(true);
+        }
+    }
+
+    private boolean setupEconomy() {
+        if (getServer().getPluginManager().getPlugin("Vault") == null) return false;
+        RegisteredServiceProvider<Economy> rsp = getServer().getServicesManager().getRegistration(Economy.class);
+        if (rsp == null) return false;
+        econ = rsp.getProvider();
+        return econ != null;
+    }
+
+    private void startMainLoop() {
+        new BukkitRunnable() {
+            @Override
+            public void run() {
+                if (currentEvent != null) {
+                    tickActiveEvent();
+                    return;
+                }
+
+                secondsUntilNext--;
+                if (secondsUntilNext == 300 || secondsUntilNext == 60) {
+                    Bukkit.broadcastMessage(color("&#FF6A00&l[Ивенты] &fСлучайный ивент появится через &#FFD700" + formatTime(secondsUntilNext) + "&f!"));
+                }
+                if (secondsUntilNext <= 0) {
+                    secondsUntilNext = AUTO_INTERVAL_SEC;
+                    EventType randType = EventType.values()[ThreadLocalRandom.current().nextInt(EventType.values().length)];
+                    int roll = ThreadLocalRandom.current().nextInt(100);
+                    Rarity randRarity = roll < 45 ? Rarity.GOVNO : (roll < 80 ? Rarity.SREDNYACHOK : Rarity.TOPCHIK);
+                    spawnEvent(randType, randRarity);
+                }
+            }
+        }.runTaskTimer(this, 20L, 20L);
+    }
+
+    private void tickActiveEvent() {
+        ActiveEvent ev = currentEvent;
+        World w = ev.center.getWorld();
+        if (w == null) return;
+
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            if (!bossBar.getPlayers().contains(p)) {
+                bossBar.addPlayer(p);
+            }
+        }
+
+        if (!ev.opened) {
+            ev.timeLeft--;
+
+            if (ev.type == EventType.BARREL) {
+                for (int deg = 0; deg < 360; deg += 15) {
+                    double rad = Math.toRadians(deg);
+                    Location pLoc = ev.center.clone().add(Math.cos(rad) * 10.0, 0.5, Math.sin(rad) * 10.0);
+                    w.spawnParticle(Particle.SOUL_FIRE_FLAME, pLoc, 1, 0, 0, 0, 0);
+                }
+
+                if (ev.timeLeft % 5 == 0 && ev.timeLeft > 0) {
+                    double progressMult = 1.0 + (1.0 - ((double) ev.timeLeft / ev.maxTime));
+                    for (Player p : w.getPlayers()) {
+                        if (p.getLocation().distanceSquared(ev.center) <= 100.0 && p.getGameMode() == GameMode.SURVIVAL) {
+                            double raw = ThreadLocalRandom.current().nextDouble(ev.rarity.minMoneyTick, ev.rarity.maxMoneyTick) * progressMult;
+                            double amount = Math.round(raw);
+                            econ.depositPlayer(p, amount);
+                            p.sendActionBar(color("&#55FF55+ " + (int) amount + "$ &7(Зона Бочки-убийцы)"));
+                            p.playSound(p.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.5f, 1.5f);
+                        }
+                    }
+                }
+
+                if (ev.timeLeft % 15 == 0 && ev.timeLeft > 0) {
+                    w.strikeLightningEffect(ev.center.clone().add(0, 3, 0));
+                }
+            } else {
+                w.spawnParticle(Particle.PORTAL, ev.center.clone().add(0.5, 1.2, 0.5), 25, 0.7, 0.7, 0.7, 0.2);
+            }
+
+            double prog = Math.max(0.0, Math.min(1.0, (double) ev.timeLeft / ev.maxTime));
+            bossBar.setProgress(prog);
+            bossBar.setTitle(color(ev.type.displayName + " &7[" + ev.rarity.displayName + "&7] &f| Коорд: &#FFD700"
+                    + ev.center.getBlockX() + " " + ev.center.getBlockY() + " " + ev.center.getBlockZ()
+                    + " &f| До открытия: &#55FF55" + formatTime(ev.timeLeft)));
+
+            updateHologram(ev, false);
+
+            if (ev.timeLeft <= 0) {
+                openEventLoot(ev);
+            }
+        } else {
+            ev.cleanupTimer--;
+            bossBar.setProgress(Math.max(0.0, (double) ev.cleanupTimer / 180.0));
+            bossBar.setTitle(color(ev.type.displayName + " &a&lОТКРЫТ! &fКоорд: &#FFD700"
+                    + ev.center.getBlockX() + " " + ev.center.getBlockY() + " " + ev.center.getBlockZ()
+                    + " &7(Исчезнет через " + formatTime(ev.cleanupTimer) + ")"));
+            updateHologram(ev, true);
+
+            if (ev.cleanupTimer <= 0) {
+                endCurrentEvent(false);
+            }
+        }
+    }
+
+    private void openEventLoot(ActiveEvent ev) {
+        ev.opened = true;
+        World w = ev.center.getWorld();
+        if (w != null) {
+            w.strikeLightningEffect(ev.center.clone().add(0, 2, 0));
+            w.playSound(ev.center, Sound.UI_TOAST_CHALLENGE_COMPLETE, 1.5f, 1.0f);
+            w.spawnParticle(Particle.TOTEM_OF_UNDYING, ev.center.clone().add(0.5, 2.0, 0.5), 100, 1.5, 1.5, 1.5, 0.3);
+        }
+
+        List<ItemStack> lootPool = NShopLootBridge.generateLoot(ev.rarity);
+        if (!ev.containerLocs.isEmpty()) {
+            Collections.shuffle(lootPool);
+            int idx = 0;
+            for (ItemStack item : lootPool) {
+                Location cLoc = ev.containerLocs.get(idx % ev.containerLocs.size());
+                BlockState state = cLoc.getBlock().getState();
+                Inventory inv = null;
+                if (state instanceof Barrel b) {
+                    inv = b.getInventory();
+                } else if (state instanceof Chest c) {
+                    inv = c.getInventory();
+                }
+
+                if (inv != null) {
+                    int slot = ThreadLocalRandom.current().nextInt(inv.getSize());
+                    inv.setItem(slot, item);
+                }
+                idx++;
+            }
+        }
+
+        Bukkit.broadcastMessage("");
+        Bukkit.broadcastMessage(color("&#FF6A00╔══════════════════════════════════════════╗"));
+        Bukkit.broadcastMessage(color("  " + ev.type.displayName + " &7[" + ev.rarity.displayName + "&7] &#55FF55&lОТКРЫТ!"));
+        Bukkit.broadcastMessage(color("  &fУспейте забрать ценные ресурсы на координатах:"));
+        Bukkit.broadcastMessage(color("  &#FFD700X: " + ev.center.getBlockX() + "  Y: " + ev.center.getBlockY() + "  Z: " + ev.center.getBlockZ()));
+        Bukkit.broadcastMessage(color("&#FF6A00╚══════════════════════════════════════════╝"));
+        Bukkit.broadcastMessage("");
+    }
+
+    public boolean spawnEvent(EventType type, Rarity rarity) {
+        if (currentEvent != null) return false;
+        World world = Bukkit.getWorld("world");
+        if (world == null) world = Bukkit.getWorlds().get(0);
+
+        Location loc = findSafeLocation(world);
+        ActiveEvent ev = new ActiveEvent(type, rarity, loc);
+        currentEvent = ev;
+
+        if (type == EventType.BARREL) {
+            buildKillerBarrel(ev);
+        } else {
+            buildMysticChest(ev);
+        }
+
+        Location holoLoc = loc.clone().add(0.5, type == EventType.BARREL ? 4.3 : 2.3, 0.5);
+        ev.hologram = (TextDisplay) world.spawnEntity(holoLoc, EntityType.TEXT_DISPLAY);
+        ev.hologram.setBillboard(Display.Billboard.CENTER);
+        ev.hologram.setSeeThrough(true);
+        updateHologram(ev, false);
+
+        bossBar = Bukkit.createBossBar(color(type.displayName), rarity.barColor, BarStyle.SEGMENTED_10);
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            bossBar.addPlayer(p);
+            p.playSound(p.getLocation(), Sound.ENTITY_ENDER_DRAGON_GROWL, 0.7f, 1.2f);
+        }
+
+        Bukkit.broadcastMessage("");
+        Bukkit.broadcastMessage(color("&#FF6A00╔══════════════════════════════════════════╗"));
+        Bukkit.broadcastMessage(color("  &fНа сервере появился ивент: " + type.displayName));
+        Bukkit.broadcastMessage(color("  &fРедкость лута: " + rarity.displayName));
+        Bukkit.broadcastMessage(color("  &fКоординаты: &#FFD700X: " + loc.getBlockX() + "  Y: " + loc.getBlockY() + "  Z: " + loc.getBlockZ()));
+        Bukkit.broadcastMessage(color("  &fОткрытие через: &#55FF55" + formatTime(rarity.durationSec)));
+        Bukkit.broadcastMessage(color("&#FF6A00╚══════════════════════════════════════════╝"));
+        Bukkit.broadcastMessage("");
+
+        return true;
+    }
+            w.strikeLightningEffect(ev.center.clone().add(0, 2, 0));
+            w.playSound(ev.center, Sound.UI_TOAST_CHALLENGE_COMPLETE, 1.5f, 1.0f);
+            w.spawnParticle(Particle.TOTEM_OF_UNDYING, ev.center.clone().add(0.5, 2.0, 0.5), 100, 1.5, 1.5, 1.5, 0.3);
+        }
+
+        List<ItemStack> lootPool = NShopLootBridge.generateLoot(ev.rarity);
+        if (!ev.containerLocs.isEmpty()) {
+            Collections.shuffle(lootPool);
+            int idx = 0;
+            for (ItemStack item : lootPool) {
+                Location cLoc = ev.containerLocs.get(idx % ev.containerLocs.size());
+                BlockState state = cLoc.getBlock().getState();
+                Inventory inv = null;
+                if (state instanceof Barrel b) {
+                    inv = b.getInventory();
+                } else if (state instanceof Chest c) {
+                    inv = c.getInventory();
+                }
+
+                if (inv != null) {
+                    int slot = ThreadLocalRandom.current().nextInt(inv.getSize());
+                    inv.setItem(slot, item);
+                }
+                idx++;
+            }
+        }
+
+        Bukkit.broadcastMessage("");
+        Bukkit.broadcastMessage(color("&#FF6A00╔══════════════════════════════════════════╗"));
+        Bukkit.broadcastMessage(color("  " + ev.type.displayName + " &7[" + ev.rarity.displayName + "&7] &#55FF55&lОТКРЫТ!"));
+        Bukkit.broadcastMessage(color("  &fУспейте забрать ценные ресурсы на координатах:"));
+        Bukkit.broadcastMessage(color("  &#FFD700X: " + ev.center.getBlockX() + "  Y: " + ev.center.getBlockY() + "  Z: " + ev.center.getBlockZ()));
+        Bukkit.broadcastMessage(color("&#FF6A00╚══════════════════════════════════════════╝"));
+        Bukkit.broadcastMessage("");
+    }
+
+    public boolean spawnEvent(EventType type, Rarity rarity) {
+        if (currentEvent != null) return false;
+        World world = Bukkit.getWorld("world");
+        if (world == null) world = Bukkit.getWorlds().get(0);
+
+        Location loc = findSafeLocation(world);
+        ActiveEvent ev = new ActiveEvent(type, rarity, loc);
+        currentEvent = ev;
+
+        if (type == EventType.BARREL) {
+            buildKillerBarrel(ev);
+        } else {
+            buildMysticChest(ev);
+        }
+
+        Location holoLoc = loc.clone().add(0.5, type == EventType.BARREL ? 4.3 : 2.3, 0.5);
+        ev.hologram = (TextDisplay) world.spawnEntity(holoLoc, EntityType.TEXT_DISPLAY);
+        ev.hologram.setBillboard(Display.Billboard.CENTER);
+        ev.hologram.setSeeThrough(true);
+        updateHologram(ev, false);
+
+        bossBar = Bukkit.createBossBar(color(type.displayName), rarity.barColor, BarStyle.SEGMENTED_10);
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            bossBar.addPlayer(p);
+            p.playSound(p.getLocation(), Sound.ENTITY_ENDER_DRAGON_GROWL, 0.7f, 1.2f);
+        }
+
+        Bukkit.broadcastMessage("");
+        Bukkit.broadcastMessage(color("&#FF6A00╔══════════════════════════════════════════╗"));
+        Bukkit.broadcastMessage(color("  &fНа сервере появился ивент: " + type.displayName));
+        Bukkit.broadcastMessage(color("  &fРедкость лута: " + rarity.displayName));
+        Bukkit.broadcastMessage(color("  &fКоординаты: &#FFD700X: " + loc.getBlockX() + "  Y: " + loc.getBlockY() + "  Z: " + loc.getBlockZ()));
+        Bukkit.broadcastMessage(color("  &fОткрытие через: &#55FF55" + formatTime(rarity.durationSec)));
+        Bukkit.broadcastMessage(color("&#FF6A00╚══════════════════════════════════════════╝"));
+        Bukkit.broadcastMessage("");
+
+        return true;
+    }

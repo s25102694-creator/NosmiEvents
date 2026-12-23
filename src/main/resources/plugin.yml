@@ -1,0 +1,21 @@
+name: NosmiEvents
+version: 1.0
+main: ru.nosmiworld.nosmievents.NosmiEvents
+api-version: '1.21'
+depend: [Vault]
+softdepend: [NosmiNShop]
+commands:
+  event:
+    description: Управление ивентами NosmiWorld
+    usage: /event <delay|start>
+permissions:
+  nosmievents.start.use:
+    default: op
+  nosmievents.start.rarity.govno:
+    default: op
+  nosmievents.start.rarity.srednyachok:
+    default: op
+  nosmievents.start.rarity.topchik:
+    default: op
+  nosmievents.bypass.cooldown:
+    default: op

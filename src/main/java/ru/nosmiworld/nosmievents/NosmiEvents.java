@@ -337,77 +337,241 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
 
         return true;
     }
-            w.strikeLightningEffect(ev.center.clone().add(0, 2, 0));
-            w.playSound(ev.center, Sound.UI_TOAST_CHALLENGE_COMPLETE, 1.5f, 1.0f);
-            w.spawnParticle(Particle.TOTEM_OF_UNDYING, ev.center.clone().add(0.5, 2.0, 0.5), 100, 1.5, 1.5, 1.5, 0.3);
-        }
+    private void buildKillerBarrel(ActiveEvent ev) {
+        Location c = ev.center;
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                setAndSave(ev, c.clone().add(dx, 0, dz), Material.DARK_PRISMARINE);
 
-        List<ItemStack> lootPool = NShopLootBridge.generateLoot(ev.rarity);
-        if (!ev.containerLocs.isEmpty()) {
-            Collections.shuffle(lootPool);
-            int idx = 0;
-            for (ItemStack item : lootPool) {
-                Location cLoc = ev.containerLocs.get(idx % ev.containerLocs.size());
-                BlockState state = cLoc.getBlock().getState();
-                Inventory inv = null;
-                if (state instanceof Barrel b) {
-                    inv = b.getInventory();
-                } else if (state instanceof Chest c) {
-                    inv = c.getInventory();
+                if (Math.abs(dx) == 2 || Math.abs(dz) == 2) {
+                    Material borderMat = (Math.abs(dx) == 2 && Math.abs(dz) == 2)
+                            ? Material.CHISELED_SANDSTONE
+                            : Material.PRISMARINE_BRICKS;
+                    setAndSave(ev, c.clone().add(dx, 1, dz), borderMat);
+                } else if (dx != 0 || dz != 0) {
+                    Block waterBlock = setAndSave(ev, c.clone().add(dx, 1, dz), Material.WATER);
+                    if (waterBlock.getBlockData() instanceof Levelled lvl) {
+                        lvl.setLevel(0);
+                        waterBlock.setBlockData(lvl);
+                    }
                 }
-
-                if (inv != null) {
-                    int slot = ThreadLocalRandom.current().nextInt(inv.getSize());
-                    inv.setItem(slot, item);
-                }
-                idx++;
             }
         }
 
-        Bukkit.broadcastMessage("");
-        Bukkit.broadcastMessage(color("&#FF6A00╔══════════════════════════════════════════╗"));
-        Bukkit.broadcastMessage(color("  " + ev.type.displayName + " &7[" + ev.rarity.displayName + "&7] &#55FF55&lОТКРЫТ!"));
-        Bukkit.broadcastMessage(color("  &fУспейте забрать ценные ресурсы на координатах:"));
-        Bukkit.broadcastMessage(color("  &#FFD700X: " + ev.center.getBlockX() + "  Y: " + ev.center.getBlockY() + "  Z: " + ev.center.getBlockZ()));
-        Bukkit.broadcastMessage(color("&#FF6A00╚══════════════════════════════════════════╝"));
-        Bukkit.broadcastMessage("");
+        for (int dy = 1; dy <= 3; dy++) {
+            Location bLoc = c.clone().add(0, dy, 0);
+            setAndSave(ev, bLoc, Material.BARREL);
+            ev.containerLocs.add(bLoc);
+        }
     }
 
-    public boolean spawnEvent(EventType type, Rarity rarity) {
-        if (currentEvent != null) return false;
-        World world = Bukkit.getWorld("world");
-        if (world == null) world = Bukkit.getWorlds().get(0);
+    private void buildMysticChest(ActiveEvent ev) {
+        Location c = ev.center;
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                Material mat = (dx == 0 && dz == 0) ? Material.CRYING_OBSIDIAN : Material.OBSIDIAN;
+                setAndSave(ev, c.clone().add(dx, 0, dz), mat);
+            }
+        }
+        Location chestLoc = c.clone().add(0, 1, 0);
+        setAndSave(ev, chestLoc, Material.CHEST);
+        ev.containerLocs.add(chestLoc);
+    }
 
-        Location loc = findSafeLocation(world);
-        ActiveEvent ev = new ActiveEvent(type, rarity, loc);
-        currentEvent = ev;
+    private Block setAndSave(ActiveEvent ev, Location loc, Material mat) {
+        Block b = loc.getBlock();
+        ev.savedBlocks.add(b.getState());
+        b.setType(mat, false);
+        return b;
+    }
 
-        if (type == EventType.BARREL) {
-            buildKillerBarrel(ev);
-        } else {
-            buildMysticChest(ev);
+    private void endCurrentEvent(boolean silent) {
+        if (currentEvent == null) return;
+        ActiveEvent ev = currentEvent;
+
+        if (ev.hologram != null && !ev.hologram.isDead()) {
+            ev.hologram.remove();
+        }
+        if (bossBar != null) {
+            bossBar.removeAll();
+            bossBar = null;
         }
 
-        Location holoLoc = loc.clone().add(0.5, type == EventType.BARREL ? 4.3 : 2.3, 0.5);
-        ev.hologram = (TextDisplay) world.spawnEntity(holoLoc, EntityType.TEXT_DISPLAY);
-        ev.hologram.setBillboard(Display.Billboard.CENTER);
-        ev.hologram.setSeeThrough(true);
-        updateHologram(ev, false);
-
-        bossBar = Bukkit.createBossBar(color(type.displayName), rarity.barColor, BarStyle.SEGMENTED_10);
-        for (Player p : Bukkit.getOnlinePlayers()) {
-            bossBar.addPlayer(p);
-            p.playSound(p.getLocation(), Sound.ENTITY_ENDER_DRAGON_GROWL, 0.7f, 1.2f);
+        Collections.reverse(ev.savedBlocks);
+        for (BlockState state : ev.savedBlocks) {
+            state.update(true, false);
         }
 
-        Bukkit.broadcastMessage("");
-        Bukkit.broadcastMessage(color("&#FF6A00╔══════════════════════════════════════════╗"));
-        Bukkit.broadcastMessage(color("  &fНа сервере появился ивент: " + type.displayName));
-        Bukkit.broadcastMessage(color("  &fРедкость лута: " + rarity.displayName));
-        Bukkit.broadcastMessage(color("  &fКоординаты: &#FFD700X: " + loc.getBlockX() + "  Y: " + loc.getBlockY() + "  Z: " + loc.getBlockZ()));
-        Bukkit.broadcastMessage(color("  &fОткрытие через: &#55FF55" + formatTime(rarity.durationSec)));
-        Bukkit.broadcastMessage(color("&#FF6A00╚══════════════════════════════════════════╝"));
-        Bukkit.broadcastMessage("");
+        currentEvent = null;
+        if (!silent) {
+            Bukkit.broadcastMessage(color("&#FF6A00&l[Ивенты] &7Ивент завершился и исчез. Следующий через &#FFD70030 мин."));
+        }
+    }
+
+    private void updateHologram(ActiveEvent ev, boolean opened) {
+        if (ev.hologram == null || ev.hologram.isDead()) return;
+        String status = opened
+                ? "&#55FF55&lОТКРЫТ! Забирай лут!"
+                : "&fДо открытия: &#FFD700" + formatTime(ev.timeLeft);
+        String extra = (ev.type == EventType.BARREL && !opened)
+                ? "\n&#55FFFFСтойте рядом (10м) для получения $!"
+                : "";
+        ev.hologram.setText(color(ev.type.displayName + "\n&7Редкость: " + ev.rarity.displayName + "\n" + status + extra));
+    }
+
+    private Location findSafeLocation(World world) {
+        for (int attempt = 0; attempt < 40; attempt++) {
+            int x = ThreadLocalRandom.current().nextInt(-1500, 1500);
+            int z = ThreadLocalRandom.current().nextInt(-1500, 1500);
+            int y = world.getHighestBlockYAt(x, z);
+            Block highest = world.getBlockAt(x, y, z);
+            if (!highest.isLiquid() && y > 55 && y < 220) {
+                return new Location(world, x, y + 1, z);
+            }
+        }
+        return new Location(world, 0, world.getHighestBlockYAt(0, 0) + 1, 0);
+    }
+
+    @EventHandler
+    public void onBreak(BlockBreakEvent e) {
+        if (isEventBlock(e.getBlock().getLocation())) {
+            e.setCancelled(true);
+            e.getPlayer().sendMessage(color("&cНельзя ломать блоки активного ивента!"));
+        }
+    }
+
+    @EventHandler
+    public void onExplode(EntityExplodeEvent e) {
+        e.blockList().removeIf(b -> isEventBlock(b.getLocation()));
+    }
+
+    @EventHandler
+    public void onBlockExplode(BlockExplodeEvent e) {
+        e.blockList().removeIf(b -> isEventBlock(b.getLocation()));
+    }
+
+    private boolean isEventBlock(Location loc) {
+        if (currentEvent == null) return false;
+        for (BlockState bs : currentEvent.savedBlocks) {
+            if (bs.getLocation().equals(loc)) return true;
+        }
+        return false;
+    }
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+        if (args.length == 0) {
+            sender.sendMessage(color("&#FF6A00&lNosmiEvents &8| &fПомощь:"));
+            sender.sendMessage(color("&e/event delay &7— узнать время до следующего ивента"));
+            sender.sendMessage(color("&e/event start <barrel|mystic> <govno|srednyachok|topchik> &7— запустить ивент"));
+            return true;
+        }
+
+        if (args[0].equalsIgnoreCase("delay")) {
+            if (currentEvent != null) {
+                sender.sendMessage(color("&#FF6A00&l[Ивенты] &fСейчас идёт " + currentEvent.type.displayName
+                        + " &7[" + currentEvent.rarity.displayName + "&7] &fна &#FFD700"
+                        + currentEvent.center.getBlockX() + " " + currentEvent.center.getBlockY() + " " + currentEvent.center.getBlockZ()));
+            } else {
+                sender.sendMessage(color("&#FF6A00&l[Ивенты] &fДо следующего случайного ивента осталось: &#55FF55" + formatTime(secondsUntilNext)));
+            }
+            return true;
+        }
+
+        if (args[0].equalsIgnoreCase("start")) {
+            if (!sender.hasPermission("nosmievents.start.use")) {
+                sender.sendMessage(color("&cУ вас нет прав на запуск ивентов!"));
+                return true;
+            }
+            if (args.length < 3) {
+                sender.sendMessage(color("&cИспользование: /event start <barrel|mystic> <govno|srednyachok|topchik>"));
+                return true;
+            }
+
+            EventType type = EventType.fromString(args[1]);
+            Rarity rarity = Rarity.fromString(args[2]);
+            if (type == null || rarity == null) {
+                sender.sendMessage(color("&cНеверный тип ивента или редкость! Доступно: barrel/mystic и govno/srednyachok/topchik"));
+                return true;
+            }
+
+            if (!sender.hasPermission("nosmievents.start.rarity." + rarity.id)) {
+                sender.sendMessage(color("&cВаш донат не позволяет запускать ивент редкости " + rarity.displayName + "&c!"));
+                return true;
+            }
+
+            if (currentEvent != null) {
+                sender.sendMessage(color("&cСейчас уже активен другой ивент! Дождитесь его окончания."));
+                return true;
+            }
+
+            if (sender instanceof Player p && !p.isOp() && !p.hasPermission("nosmievents.bypass.cooldown")) {
+                long lastUsed = cooldownCfg.getLong("players." + p.getUniqueId(), 0L);
+                long now = System.currentTimeMillis();
+                if (now - lastUsed < PLAYER_COOLDOWN_MS) {
+                    long remSec = (PLAYER_COOLDOWN_MS - (now - lastUsed)) / 1000L;
+                    sender.sendMessage(color("&cВы уже запускали ивент! Повторный запуск будет доступен через &#FFD700" + formatDurationLong(remSec)));
+                    return true;
+                }
+                cooldownCfg.set("players." + p.getUniqueId(), now);
+                try {
+                    cooldownCfg.save(cooldownFile);
+                } catch (IOException ignored) {
+                }
+            }
+
+            secondsUntilNext = AUTO_INTERVAL_SEC;
+            spawnEvent(type, rarity);
+            sender.sendMessage(color("&#55FF55✔ Вы успешно запустили ивент " + type.displayName + " &a[" + rarity.displayName + "&a]!"));
+            return true;
+        }
 
         return true;
     }
+
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command cmd, String alias, String[] args) {
+        if (args.length == 1) return List.of("delay", "start");
+        if (args.length == 2 && args[0].equalsIgnoreCase("start")) return List.of("barrel", "mystic");
+        if (args.length == 3 && args[0].equalsIgnoreCase("start")) {
+            List<String> list = new ArrayList<>();
+            for (Rarity r : Rarity.values()) {
+                if (sender.hasPermission("nosmievents.start.rarity." + r.id)) {
+                    list.add(r.id);
+                }
+            }
+            return list;
+        }
+        return List.of();
+    }
+
+    private String formatTime(long totalSec) {
+        long m = totalSec / 60;
+        long s = totalSec % 60;
+        return String.format("%02d:%02d", m, s);
+    }
+
+    private String formatDurationLong(long totalSec) {
+        long days = totalSec / 86400;
+        long hours = (totalSec % 86400) / 3600;
+        long mins = (totalSec % 3600) / 60;
+        return days + " дн. " + hours + " ч. " + mins + " мин.";
+    }
+
+    private static final Pattern HEX_PATTERN = Pattern.compile("&#([A-Fa-f0-9]{6})");
+
+    public static String color(String text) {
+        Matcher matcher = HEX_PATTERN.matcher(text);
+        StringBuilder sb = new StringBuilder();
+        while (matcher.find()) {
+            String hex = matcher.group(1);
+            StringBuilder rep = new StringBuilder("§x");
+            for (char c : hex.toCharArray()) {
+                rep.append('§').append(c);
+            }
+            matcher.appendReplacement(sb, rep.toString());
+        }
+        matcher.appendTail(sb);
+        return ChatColor.translateAlternateColorCodes('&', sb.toString());
+    }
+}

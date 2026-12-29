@@ -23,14 +23,18 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabCompleter;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Display;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.TextDisplay;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.RegisteredServiceProvider;
@@ -41,7 +45,10 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedList;
 import java.util.List;
+import java.util.Queue;
+import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -54,8 +61,9 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
 
     private static final long AUTO_INTERVAL_SEC = 30 * 60L;
     private static final long PLAYER_COOLDOWN_MS = 3L * 24 * 60 * 60 * 1000;
-    private long secondsUntilNext = AUTO_INTERVAL_SEC;
+    private static final String HOLO_TAG = "nosmievents_holo";
 
+    private long secondsUntilNext = AUTO_INTERVAL_SEC;
     private ActiveEvent currentEvent = null;
     private BossBar bossBar;
 
@@ -112,18 +120,21 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
         final EventType type;
         final Rarity rarity;
         final Location center;
+        final Location holoLoc;
         final List<BlockState> savedBlocks = new ArrayList<>();
         final List<Location> containerLocs = new ArrayList<>();
-        TextDisplay hologram;
+        final Queue<ItemStack> pendingLoot = new LinkedList<>();
+        UUID hologramId;
         int timeLeft;
         int maxTime;
         boolean opened = false;
         int cleanupTimer = 180;
 
-        ActiveEvent(EventType type, Rarity rarity, Location center) {
+        ActiveEvent(EventType type, Rarity rarity, Location center, Location holoLoc) {
             this.type = type;
             this.rarity = rarity;
             this.center = center;
+            this.holoLoc = holoLoc;
             this.timeLeft = rarity.durationSec;
             this.maxTime = rarity.durationSec;
         }
@@ -136,7 +147,6 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
-
         cooldownFile = new File(getDataFolder(), "cooldowns.yml");
         if (!cooldownFile.exists()) {
             getDataFolder().mkdirs();
@@ -146,11 +156,11 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
             }
         }
         cooldownCfg = YamlConfiguration.loadConfiguration(cooldownFile);
-
-        getCommand("event").setExecutor(this);
-        getCommand("event").setTabCompleter(this);
+        if (getCommand("event") != null) {
+            getCommand("event").setExecutor(this);
+            getCommand("event").setTabCompleter(this);
+        }
         Bukkit.getPluginManager().registerEvents(this, this);
-
         startMainLoop();
     }
 
@@ -177,7 +187,6 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
                     tickActiveEvent();
                     return;
                 }
-
                 secondsUntilNext--;
                 if (secondsUntilNext == 300 || secondsUntilNext == 60) {
                     Bukkit.broadcastMessage(color("&#FF6A00&l[Ивенты] &fСлучайный ивент появится через &#FFD700" + formatTime(secondsUntilNext) + "&f!"));
@@ -199,7 +208,7 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
         if (w == null) return;
 
         for (Player p : Bukkit.getOnlinePlayers()) {
-            if (!bossBar.getPlayers().contains(p)) {
+            if (bossBar != null && !bossBar.getPlayers().contains(p)) {
                 bossBar.addPlayer(p);
             }
         }
@@ -235,10 +244,12 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
             }
 
             double prog = Math.max(0.0, Math.min(1.0, (double) ev.timeLeft / ev.maxTime));
-            bossBar.setProgress(prog);
-            bossBar.setTitle(color(ev.type.displayName + " &7[" + ev.rarity.displayName + "&7] &f| Коорд: &#FFD700"
-                    + ev.center.getBlockX() + " " + ev.center.getBlockY() + " " + ev.center.getBlockZ()
-                    + " &f| До открытия: &#55FF55" + formatTime(ev.timeLeft)));
+            if (bossBar != null) {
+                bossBar.setProgress(prog);
+                bossBar.setTitle(color(ev.type.displayName + " &7[" + ev.rarity.displayName + "&7] &f| Коорд: &#FFD700"
+                        + ev.center.getBlockX() + " " + ev.center.getBlockY() + " " + ev.center.getBlockZ()
+                        + " &f| До открытия: &#55FF55" + formatTime(ev.timeLeft)));
+            }
 
             updateHologram(ev, false);
 
@@ -247,10 +258,24 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
             }
         } else {
             ev.cleanupTimer--;
-            bossBar.setProgress(Math.max(0.0, (double) ev.cleanupTimer / 180.0));
-            bossBar.setTitle(color(ev.type.displayName + " &a&lОТКРЫТ! &fКоорд: &#FFD700"
-                    + ev.center.getBlockX() + " " + ev.center.getBlockY() + " " + ev.center.getBlockZ()
-                    + " &7(Исчезнет через " + formatTime(ev.cleanupTimer) + ")"));
+
+            // Постепенный спавн лута каждую секунду (1-2 предмета в сек, как на FunTime)
+            if (!ev.pendingLoot.isEmpty()) {
+                int perSec = ThreadLocalRandom.current().nextInt(1, 3);
+                for (int i = 0; i < perSec && !ev.pendingLoot.isEmpty(); i++) {
+                    insertSingleItem(ev, ev.pendingLoot.poll());
+                }
+                w.playSound(ev.center, Sound.ENTITY_ITEM_PICKUP, 0.45f, 1.4f);
+                w.spawnParticle(Particle.HAPPY_VILLAGER, ev.center.clone().add(0.5, 2.0, 0.5), 8, 0.6, 0.8, 0.6, 0.05);
+            }
+
+            if (bossBar != null) {
+                bossBar.setProgress(Math.max(0.0, (double) ev.cleanupTimer / 180.0));
+                bossBar.setTitle(color(ev.type.displayName + " &a&lОТКРЫТ! &fКоорд: &#FFD700"
+                        + ev.center.getBlockX() + " " + ev.center.getBlockY() + " " + ev.center.getBlockZ()
+                        + " &7(Исчезнет через " + formatTime(ev.cleanupTimer) + ")"));
+            }
+
             updateHologram(ev, true);
 
             if (ev.cleanupTimer <= 0) {
@@ -269,34 +294,50 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
         }
 
         List<ItemStack> lootPool = NShopLootBridge.generateLoot(ev.rarity);
-        if (!ev.containerLocs.isEmpty()) {
-            Collections.shuffle(lootPool);
-            int idx = 0;
-            for (ItemStack item : lootPool) {
-                Location cLoc = ev.containerLocs.get(idx % ev.containerLocs.size());
-                BlockState state = cLoc.getBlock().getState();
-                Inventory inv = null;
-                if (state instanceof Barrel b) {
-                    inv = b.getInventory();
-                } else if (state instanceof Chest c) {
-                    inv = c.getInventory();
-                }
+        ev.pendingLoot.clear();
+        ev.pendingLoot.addAll(lootPool);
 
-                if (inv != null) {
-                    int slot = ThreadLocalRandom.current().nextInt(inv.getSize());
-                    inv.setItem(slot, item);
-                }
-                idx++;
-            }
+        // Сразу кладём стартовую волну (6 предметов), остальное доспавнится каждую секунду
+        for (int i = 0; i < 6 && !ev.pendingLoot.isEmpty(); i++) {
+            insertSingleItem(ev, ev.pendingLoot.poll());
         }
+
+        updateHologram(ev, true);
 
         Bukkit.broadcastMessage("");
         Bukkit.broadcastMessage(color("&#FF6A00╔══════════════════════════════════════════╗"));
         Bukkit.broadcastMessage(color("  " + ev.type.displayName + " &7[" + ev.rarity.displayName + "&7] &#55FF55&lОТКРЫТ!"));
-        Bukkit.broadcastMessage(color("  &fУспейте забрать ценные ресурсы на координатах:"));
+        Bukkit.broadcastMessage(color("  &fРесурсы начали появляться внутри! Координаты:"));
         Bukkit.broadcastMessage(color("  &#FFD700X: " + ev.center.getBlockX() + "  Y: " + ev.center.getBlockY() + "  Z: " + ev.center.getBlockZ()));
         Bukkit.broadcastMessage(color("&#FF6A00╚══════════════════════════════════════════╝"));
         Bukkit.broadcastMessage("");
+    }
+
+    private void insertSingleItem(ActiveEvent ev, ItemStack item) {
+        if (item == null || ev.containerLocs.isEmpty()) return;
+        Location cLoc = ev.containerLocs.get(ThreadLocalRandom.current().nextInt(ev.containerLocs.size()));
+        BlockState state = cLoc.getBlock().getState();
+        Inventory inv = null;
+        if (state instanceof Barrel b) {
+            inv = b.getInventory();
+        } else if (state instanceof Chest c) {
+            inv = c.getInventory();
+        }
+        if (inv == null) return;
+
+        List<Integer> emptySlots = new ArrayList<>();
+        for (int s = 0; s < inv.getSize(); s++) {
+            ItemStack cur = inv.getItem(s);
+            if (cur == null || cur.getType().isAir()) {
+                emptySlots.add(s);
+            }
+        }
+        if (!emptySlots.isEmpty()) {
+            int chosen = emptySlots.get(ThreadLocalRandom.current().nextInt(emptySlots.size()));
+            inv.setItem(chosen, item);
+        } else {
+            inv.addItem(item);
+        }
     }
 
     public boolean spawnEvent(EventType type, Rarity rarity) {
@@ -305,7 +346,8 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
         if (world == null) world = Bukkit.getWorlds().get(0);
 
         Location loc = findSafeLocation(world);
-        ActiveEvent ev = new ActiveEvent(type, rarity, loc);
+        Location holoLoc = loc.clone().add(0.5, type == EventType.BARREL ? 4.3 : 2.3, 0.5);
+        ActiveEvent ev = new ActiveEvent(type, rarity, loc, holoLoc);
         currentEvent = ev;
 
         if (type == EventType.BARREL) {
@@ -314,10 +356,7 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
             buildMysticChest(ev);
         }
 
-        Location holoLoc = loc.clone().add(0.5, type == EventType.BARREL ? 4.3 : 2.3, 0.5);
-        ev.hologram = (TextDisplay) world.spawnEntity(holoLoc, EntityType.TEXT_DISPLAY);
-        ev.hologram.setBillboard(Display.Billboard.CENTER);
-        ev.hologram.setSeeThrough(true);
+        getOrCreateHologram(ev);
         updateHologram(ev, false);
 
         bossBar = Bukkit.createBossBar(color(type.displayName), rarity.barColor, BarStyle.SEGMENTED_10);
@@ -334,15 +373,14 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
         Bukkit.broadcastMessage(color("  &fОткрытие через: &#55FF55" + formatTime(rarity.durationSec)));
         Bukkit.broadcastMessage(color("&#FF6A00╚══════════════════════════════════════════╝"));
         Bukkit.broadcastMessage("");
-
         return true;
     }
+
     private void buildKillerBarrel(ActiveEvent ev) {
         Location c = ev.center;
         for (int dx = -2; dx <= 2; dx++) {
             for (int dz = -2; dz <= 2; dz++) {
                 setAndSave(ev, c.clone().add(dx, 0, dz), Material.DARK_PRISMARINE);
-
                 if (Math.abs(dx) == 2 || Math.abs(dz) == 2) {
                     Material borderMat = (Math.abs(dx) == 2 && Math.abs(dz) == 2)
                             ? Material.CHISELED_SANDSTONE
@@ -357,7 +395,6 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
                 }
             }
         }
-
         for (int dy = 1; dy <= 3; dy++) {
             Location bLoc = c.clone().add(0, dy, 0);
             setAndSave(ev, bLoc, Material.BARREL);
@@ -389,12 +426,18 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
         if (currentEvent == null) return;
         ActiveEvent ev = currentEvent;
 
-        if (ev.hologram != null && !ev.hologram.isDead()) {
-            ev.hologram.remove();
-        }
+        removeHologram(ev);
+
         if (bossBar != null) {
             bossBar.removeAll();
             bossBar = null;
+        }
+
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            Location topLoc = p.getOpenInventory().getTopInventory().getLocation();
+            if (topLoc != null && ev.containerLocs.contains(topLoc)) {
+                p.closeInventory();
+            }
         }
 
         Collections.reverse(ev.savedBlocks);
@@ -408,15 +451,81 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
         }
     }
 
+    private TextDisplay getOrCreateHologram(ActiveEvent ev) {
+        World w = ev.holoLoc.getWorld();
+        if (w == null) return null;
+        if (!w.isChunkLoaded(ev.holoLoc.getBlockX() >> 4, ev.holoLoc.getBlockZ() >> 4)) return null;
+
+        if (ev.hologramId != null) {
+            Entity ent = Bukkit.getEntity(ev.hologramId);
+            if (ent instanceof TextDisplay td && !td.isDead()) {
+                return td;
+            }
+        }
+
+        for (Entity nearby : w.getNearbyEntities(ev.holoLoc, 4, 4, 4)) {
+            if (nearby instanceof TextDisplay td && td.getScoreboardTags().contains(HOLO_TAG)) {
+                ev.hologramId = td.getUniqueId();
+                return td;
+            }
+        }
+
+        TextDisplay td = (TextDisplay) w.spawnEntity(ev.holoLoc, EntityType.TEXT_DISPLAY);
+        td.setBillboard(Display.Billboard.CENTER);
+        td.setSeeThrough(true);
+        td.setShadowed(true);
+        td.addScoreboardTag(HOLO_TAG);
+        ev.hologramId = td.getUniqueId();
+        return td;
+    }
+
+    private void removeHologram(ActiveEvent ev) {
+        if (ev.hologramId != null) {
+            Entity ent = Bukkit.getEntity(ev.hologramId);
+            if (ent != null) ent.remove();
+        }
+        World w = ev.holoLoc.getWorld();
+        if (w != null) {
+            for (Entity nearby : w.getNearbyEntities(ev.holoLoc, 10, 10, 10)) {
+                if (nearby instanceof TextDisplay td && td.getScoreboardTags().contains(HOLO_TAG)) {
+                    td.remove();
+                }
+            }
+        }
+    }
+
     private void updateHologram(ActiveEvent ev, boolean opened) {
-        if (ev.hologram == null || ev.hologram.isDead()) return;
+        TextDisplay td = getOrCreateHologram(ev);
+        if (td == null || td.isDead()) return;
+
         String status = opened
-                ? "&#55FF55&lОТКРЫТ! Забирай лут!"
+                ? "&#55FF55&lОТКРЫТ! &fИсчезнет через: &#FFD700" + formatTime(ev.cleanupTimer)
                 : "&fДо открытия: &#FFD700" + formatTime(ev.timeLeft);
         String extra = (ev.type == EventType.BARREL && !opened)
                 ? "\n&#55FFFFСтойте рядом (10м) для получения $!"
                 : "";
-        ev.hologram.setText(color(ev.type.displayName + "\n&7Редкость: " + ev.rarity.displayName + "\n" + status + extra));
+        td.setText(color(ev.type.displayName + "\n&7Редкость: " + ev.rarity.displayName + "\n" + status + extra));
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onContainerInteract(PlayerInteractEvent e) {
+        if (currentEvent == null) return;
+        if (e.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+        Block clicked = e.getClickedBlock();
+        if (clicked == null) return;
+
+        Location loc = clicked.getLocation();
+        if (!currentEvent.containerLocs.contains(loc)) return;
+
+        if (!currentEvent.opened) {
+            e.setCancelled(true);
+            Player p = e.getPlayer();
+            String msg = color("&#FF6A00&l[Ивенты] &cИвент ещё заперт! Дождитесь открытия (осталось &#FFD700"
+                    + formatTime(currentEvent.timeLeft) + "&c).");
+            p.sendMessage(msg);
+            p.sendActionBar(color("&c✖ Заперто! Откроется через &#FFD700" + formatTime(currentEvent.timeLeft)));
+            p.playSound(loc, Sound.BLOCK_CHEST_LOCKED, 0.8f, 1.0f);
+        }
     }
 
     private Location findSafeLocation(World world) {
@@ -487,19 +596,16 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
                 sender.sendMessage(color("&cИспользование: /event start <barrel|mystic> <govno|srednyachok|topchik>"));
                 return true;
             }
-
             EventType type = EventType.fromString(args[1]);
             Rarity rarity = Rarity.fromString(args[2]);
             if (type == null || rarity == null) {
                 sender.sendMessage(color("&cНеверный тип ивента или редкость! Доступно: barrel/mystic и govno/srednyachok/topchik"));
                 return true;
             }
-
             if (!sender.hasPermission("nosmievents.start.rarity." + rarity.id)) {
                 sender.sendMessage(color("&cВаш донат не позволяет запускать ивент редкости " + rarity.displayName + "&c!"));
                 return true;
             }
-
             if (currentEvent != null) {
                 sender.sendMessage(color("&cСейчас уже активен другой ивент! Дождитесь его окончания."));
                 return true;
@@ -525,7 +631,6 @@ public class NosmiEvents extends JavaPlugin implements CommandExecutor, TabCompl
             sender.sendMessage(color("&#55FF55✔ Вы успешно запустили ивент " + type.displayName + " &a[" + rarity.displayName + "&a]!"));
             return true;
         }
-
         return true;
     }
 
